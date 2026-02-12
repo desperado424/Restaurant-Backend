@@ -1,16 +1,6 @@
 from django.db import models
+from menu.models import MenuItem
 from django.conf import settings
-
-class MenuItem(models.Model):
-    name = models.CharField(max_length=100)
-    price = models.DecimalField(max_digits=10, decimal_places=2)
-    image = models.ImageField(upload_to="menu/", blank=True, null=True)
-    available = models.BooleanField(default=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    def __str__(self):
-        return self.name
-
 
 class Address(models.Model):
     user = models.ForeignKey(
@@ -37,9 +27,15 @@ class Order(models.Model):
     ]
 
     PAYMENT_STATUS_CHOICES = [
-        ('pending', 'Pending'),
-        ('paid', 'Paid'),
+        ("pending", "Pending"),
+        ("paid", "Paid"),
     ]
+
+    payment_status = models.CharField(
+        max_length=20,
+        choices=PAYMENT_STATUS_CHOICES,
+        default="pending"
+    )
 
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -50,37 +46,22 @@ class Order(models.Model):
 
     address = models.ForeignKey(
         Address,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name="orders"
+        on_delete=models.CASCADE
     )
 
     status = models.CharField(
         max_length=20,
-        choices=STATUS_CHOICES,
-        default='pending'
-    )
-
-    # ✅ ADD THESE TWO FIELDS HERE
-    payment_status = models.CharField(
-        max_length=20,
-        choices=PAYMENT_STATUS_CHOICES,
+        choices=STATUS_CHOICES,  # ✅ fix here
         default='pending'
     )
 
     payment_method = models.CharField(
-        max_length=20,
+        max_length=30,
         blank=True,
         null=True
     )
 
-    total_price = models.DecimalField(
-        max_digits=10,
-        decimal_places=2,
-        default=0
-    )
-
+    total_price = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     created_at = models.DateTimeField(auto_now_add=True)
     delivered_at = models.DateTimeField(null=True, blank=True)
 

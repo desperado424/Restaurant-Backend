@@ -15,11 +15,21 @@ from django.shortcuts import get_object_or_404
 from .models import Address, MenuItem, Order, OrderItem
 from .serializers import AddressSerializer, MenuItemSerializer, OrderSerializer
 from django.db import transaction
+from menu.models import MenuItem
+from orders.models import Order
+from django.utils import timezone
 from datetime import datetime
 
 
 # Menu CRUD (Admin Menu Management) - This automatically gives: create, read, update, delete
+# class MenuItemViewSet(viewsets.ModelViewSet):
+#     queryset = MenuItem.objects.all()
+#     serializer_class = MenuItemSerializer
+
 class MenuItemViewSet(viewsets.ModelViewSet):
+    """
+    Full CRUD for MenuItems (Admin)
+    """
     queryset = MenuItem.objects.all()
     serializer_class = MenuItemSerializer
 
@@ -27,94 +37,192 @@ class MenuItemViewSet(viewsets.ModelViewSet):
 class PlaceOrderView(APIView):
     """
     API endpoint to place a new order.
-    Expects payload:
+    Expected payload:
     {
-        "address_data": {...},
-        "order_items": [{ "menu_item": 7, "quantity": 2 }]
+        "address_data": {
+            "full_name": "...",
+            "phone": "...",
+            "address": "...",
+            "city": "..."
+        },
+        "order_items": [
+            { "menu_item": 1, "quantity": 2 },
+            { "menu_item": 3, "quantity": 1 }
+        ]
     }
     """
+    
     def post(self, request, *args, **kwargs):
-        serializer = OrderSerializer(data=request.data, context={"request": request})
-        
-        try:
-            # Use transaction to ensure atomic creation of order + items
-            with transaction.atomic():
-                if serializer.is_valid(raise_exception=True):
-                    order = serializer.save()
-                    return Response(OrderSerializer(order).data, status=status.HTTP_201_CREATED)
-        except Exception as e:
-            # Catch any error and return JSON for frontend
+        data = request.data
+        order_items_data = data.get("order_items")
+        address_data = data.get("address_data")
+        user = request.user if request.user.is_authenticated else None
+
+        # Check required fields
+        errors = {}
+        if not order_items_data:
+            errors["order_items"] = ["This field is required."]
+        if not address_data:
+            errors["address_data"] = ["This field is required."]
+
+        if errors:
             return Response(
-                {"error": "Order creation failed", "details": str(e)},
+                {"error": "Invalid order data", "details": errors},
                 status=status.HTTP_400_BAD_REQUEST
             )
-    
-# Order Status Workflow
+
+        # Start transaction
+        try:
+            with transaction.atomic():
+                # Create address
+                address = Address.objects.create(user=user, **address_data)
+
+                # Create order
+                order = Order.objects.create(user=user, address=address)
+
+                total_price = 0
+
+                # Validate menu items & create order items
+                for item in order_items_data:
+                    menu_item_id = item.get("menu_item")
+                    quantity = item.get("quantity", 0)
+
+                    # Check menu item exists
+                    try:
+                        menu_item = MenuItem.objects.get(id=menu_item_id)
+                    except MenuItem.DoesNotExist:
+                        transaction.set_rollback(True)
+                        return Response(
+                            {"error": f"MenuItem with ID {menu_item_id} does not exist."},
+                            status=status.HTTP_400_BAD_REQUEST
+                        )
+
+                    if quantity <= 0:
+                        transaction.set_rollback(True)
+                        return Response(
+                            {"error": f"Quantity must be > 0 for MenuItem {menu_item.name}."},
+                            status=status.HTTP_400_BAD_REQUEST
+                        )
+
+                    # Create OrderItem
+                    OrderItem.objects.create(
+                        order=order,
+                        menu_item=menu_item,
+                        quantity=quantity
+                    )
+
+                    total_price += menu_item.price * quantity
+
+                # Save total price
+                order.total_price = total_price
+                order.save()
+
+                # Return full order
+                return Response(OrderSerializer(order).data, status=status.HTTP_201_CREATED)
+
+        except Exception as e:
+            return Response(
+                {"error": "Order creation failed", "details": str(e)},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+# ✅ Order Status Workflow
 VALID_TRANSITIONS = {
     'pending': ['cooking'],
     'cooking': ['ready'],
     'ready': ['delivered'],
 }
 
-class UpdateOrderStatusView(APIView):
-    def patch(self, request, pk):
-        order = Order.objects.get(pk=pk)
-        new_status = request.data.get('status')
 
-        if new_status not in VALID_TRANSITIONS.get(order.status, []):
-            return Response(
-                {"error": "Invalid status transition"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+# ──────────────────────────────
+# Update Order Status
+# ──────────────────────────────
+class UpdateOrderStatusView(APIView):
+    """
+    PATCH /api/orders/<int:pk>/status/
+    Updates the status of a specific order and sets delivered_at if delivered.
+    """
+
+    VALID_STATUSES = ["pending", "cooking", "ready", "delivered"]
+
+    def patch(self, request, pk):
+        order = get_object_or_404(Order, pk=pk)
+        new_status = request.data.get("status")
+
+        if new_status not in self.VALID_STATUSES:
+            return Response({"error": "Invalid status."}, status=400)
+
+        # Set delivered_at automatically if moving to delivered
+        if new_status == "delivered" and not order.delivered_at:
+            order.delivered_at = timezone.localtime()
 
         order.status = new_status
-        
-        if new_status == 'delivered' and order.delivered_at is None:
-            order.delivered_at = timezone.now()
+        order.save(update_fields=["status", "delivered_at"])
 
-        order.save()
-        
+        serializer = OrderSerializer(order)
+        return Response(serializer.data, status=200)
 
-        return Response(OrderSerializer(order).data)
 
+# ──────────────────────────────
 # Dashboard API
-class DashboardView(APIView):
-    def get(self, request):
-        today = now().date()
+# ──────────────────────────────
 
+
+class DashboardView(APIView):
+    """
+    Returns total sales, total orders, most ordered item, and latest orders (today only).
+    Uses delivered_at for accurate sales tracking.
+    """
+
+    def get(self, request):
+        now = timezone.localtime()
+        today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        today_end = now.replace(hour=23, minute=59, second=59, microsecond=999999)
+
+        # ✅ Only delivered orders counted for sales
         delivered_today = Order.objects.filter(
-            status='delivered',
-            delivered_at__date=today
+            status="delivered",
+            delivered_at__range=(today_start, today_end),
         )
 
-        total_sales = delivered_today.aggregate(
-            total=Sum('total_price')
-        )['total'] or 0
+        total_orders = delivered_today.count()
 
-        total_orders = Order.objects.filter(
-            created_at__date=today
-        ).count()
+        total_sales = (
+            delivered_today.aggregate(total=Sum("total_price"))["total"] or 0
+        )
 
-        most_ordered_item = (
-            OrderItem.objects
-            .filter(order__created_at__date=today)
-            .values('menu_item__name')
-            .annotate(total=Sum('quantity'))
-            .order_by('-total')
+        # Most ordered item today
+        most_ordered = (
+            OrderItem.objects.filter(
+                order__status="delivered",
+                order__delivered_at__range=(today_start, today_end),
+            )
+            .values("menu_item__name")
+            .annotate(total=Sum("quantity"))
+            .order_by("-total")
             .first()
         )
 
+        latest_orders = (
+            delivered_today.order_by("-delivered_at")
+            .values("id", "status")[:5]
+        )
+
         return Response({
-            "total_sales": total_sales,
+            "total_sales": float(total_sales),
             "total_orders": total_orders,
-            "most_ordered_item": most_ordered_item
+            "most_ordered_item": most_ordered,
+            "latest_orders": list(latest_orders),
         })
 
-class OrderDetailView(APIView):
-    def get(self, request, pk):
-        order = get_object_or_404(Order, pk=pk)
-        return Response(OrderSerializer(order).data)
 
+
+class OrderListView(APIView):
+    def get(self, request):
+        orders = Order.objects.all().order_by("-created_at")  # latest first
+        serializer = OrderSerializer(orders, many=True)
+        return Response(serializer.data)
+    
 
 class DailySalesReportView(APIView):
     def get(self, request):
@@ -255,29 +363,17 @@ class OrderPaymentView(APIView):
         try:
             order = Order.objects.get(id=order_id)
         except Order.DoesNotExist:
-            return Response(
-                {"error": "Order not found"},
-                status=status.HTTP_404_NOT_FOUND
-            )
+            return Response({"error": "Order not found"}, status=404)
 
         payment_method = request.data.get("payment_method")
-
         if not payment_method:
-            return Response(
-                {"error": "payment_method is required"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            return Response({"error": "Payment method required"}, status=400)
 
-        order.payment_status = "paid"
         order.payment_method = payment_method
+        order.payment_status = "paid"   # ✅ NOT status
         order.save()
 
         return Response(
-            {
-                "message": "Payment successful",
-                "order_id": order.id,
-                "payment_status": order.payment_status,
-                "payment_method": order.payment_method,
-            },
-            status=status.HTTP_200_OK
+            {"message": "Payment successful", "id": order.id},
+            status=200
         )

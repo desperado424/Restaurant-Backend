@@ -15,22 +15,42 @@ Including another URLconf
     2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
 """
 # Connect App URLs to Project
+from django.http import HttpResponse
 from django.contrib import admin
 from django.urls import path, include
 from django.conf import settings
 from django.conf.urls.static import static
+from orders.views import DashboardView
+from .views import home
 
-
+def landing_page(request):
+    return HttpResponse("""
+        <h1>Restaurant Backend API</h1>
+        <ul>
+            <li><a href="/admin/">Admin</a></li>
+            <li><a href="/api/menu/">Menu API</a></li>
+            <li><a href="/api/orders/">Orders API</a></li>
+        </ul>
+    """)
 
 
 urlpatterns = [
+    
+    path('', landing_page),
     path('admin/', admin.site.urls),
-    path('api/', include('orders.urls')),
-    path('', include('restaurants.urls')),
+    path('api/dashboard/', DashboardView.as_view(), name='dashboard'),
+
+    # path('', home),  # root URL now goes to the home page
+    path('api/orders/', include('orders.urls')),
+    # path('', include('restaurants.urls')),
+    path('api/menu/', include('menu.urls')),  
+    
 ]
 
-urlpatterns += static(
-    settings.MEDIA_URL,
-    document_root=settings.MEDIA_ROOT
-)
+
+if settings.DEBUG:
+    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+
+
+
 
